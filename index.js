@@ -503,6 +503,8 @@ class SessionRuntime {
     this.store = store
     this.handles = new Map()
     this.disposed = false
+    this.presetId = undefined
+    this.presetReady = undefined
   }
 
   get workspaceRegistry() {
@@ -561,16 +563,41 @@ class SessionRuntime {
     return undefined
   }
 
+  /** 组合 DSH 默认 agent preset：没有它，程序化会话只有插件工具，没有 read/edit/pwsh。 */
+  async ensurePreset() {
+    if (this.presetReady !== undefined) return this.presetReady
+    this.presetReady = (async () => {
+      try {
+        const presets = this.ctx.get('agentPresets')
+        if (presets === undefined || typeof presets.resolve !== 'function') return undefined
+        const resolved = await presets.resolve(this.presetId)
+        if (resolved === undefined || typeof resolved.id !== 'string') return undefined
+        return {
+          agentPreset: resolved.id,
+          setup: async agentCtx => {
+            await presets.mount(agentCtx, resolved.id)
+          },
+        }
+      } catch (error) {
+        console.warn('[dsh-lite-kanban] 组合 agent preset 失败，将使用裸宿主组合：', error?.message ?? error)
+        return undefined
+      }
+    })()
+    return this.presetReady
+  }
+
   async createAgent({ sessionId, cwd, title, model: explicitModel }) {
     const agents = this.ctx.agents
     if (agents === undefined || typeof agents.create !== 'function') {
       throw httpError(503, '会话服务（ctx.agents）不可用')
     }
     const model = explicitModel ?? this.modelOptions()
+    const composition = await this.ensurePreset()
     const handle = await agents.create({
       sessionId,
-      meta: { cwd },
+      meta: { cwd, ...(composition !== undefined ? { agentPreset: composition.agentPreset } : {}) },
       ...(model !== undefined ? { agentOptions: model } : {}),
+      ...(composition !== undefined ? { setup: composition.setup } : {}),
     })
     try {
       const workspace = this.workspaceRegistry?.get?.(this.currentProjectId)
@@ -793,9 +820,11 @@ class SessionRuntime {
       if (handle === undefined) {
         try {
           const model = task.model ?? requirement.model ?? this.modelOptions()
+          const composition = await this.ensurePreset()
           handle = await this.ctx.agents.resume({
             resumeSessionId: sessionId,
             ...(model !== undefined ? { agentOptions: model } : {}),
+            ...(composition !== undefined ? { setup: composition.setup } : {}),
           })
           this.handles.set(sessionId, handle)
         } catch (error) {
