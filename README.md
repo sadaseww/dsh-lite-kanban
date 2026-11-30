@@ -37,16 +37,22 @@
 
 要求：DSH 0.2.2-rc.5（其他版本未验证）、Node.js ≥ 20。
 
-在 DSH 会话中让 Agent 执行：
+先克隆本仓库：
+
+```bash
+git clone https://github.com/sadaseww/dsh-lite-kanban.git
+```
+
+然后在本机 DSH 会话中让 Agent 安装克隆目录：
 
 ```text
-plugin_manager install_bundle target="<本目录的绝对路径>"
+plugin_manager install_bundle target="<克隆目录的绝对路径>"
 ```
 
 例如：
 
 ```text
-plugin_manager install_bundle target="D:\个人\dsh-lite-kanban"
+plugin_manager install_bundle target="D:\tools\dsh-lite-kanban"
 ```
 
 安装后刷新 Web GUI（必要时重启 DSH），侧边栏应出现「需求任务看板」。
