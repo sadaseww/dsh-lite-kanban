@@ -351,7 +351,7 @@ class TaskStore {
         }
         if (Number.isInteger(parsed.revision)) this.revision = parsed.revision
       } else {
-        console.warn(`[dsh-lite-kanban] 数据文件为旧版结构（${this.file}），已按新模型重置，旧演示数据不再迁移`)
+        console.warn(`[dsh-lite-kanban] 数据文件为旧版结构（${this.file}），已按新模型重置，旧版数据不再迁移`)
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') {
