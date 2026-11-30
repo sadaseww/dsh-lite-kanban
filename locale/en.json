@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Requirement Task Board",
+    "description": "The requirement session is read-only and produces only requirement/task drafts, supports multiple rounds and one-click AI expansion of a one-line requirement; requirements choose a splitting granularity (none / by project / by module / by feature) and drafts/tasks can target different projects, so a frontend, backend and H5 each become their own task card; requirements/tasks can pin a model, a requirement can create its own branch and worktree, run on a schedule, and auto-start tasks after splitting; requirements are grouped by project; selected drafts split into task cards directly (an unfinished requirement is completed automatically); task cards are collapsed by default with prerequisite dependencies, and task sessions get file/git permissions automatically; after a task is done, route adjustments back to its session; the review card audits once all tasks are done.",
+    "detail": "docs/DETAIL.md"
+  }
+}

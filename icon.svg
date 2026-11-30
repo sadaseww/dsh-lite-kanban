@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Requirement Task Board">
+  <rect x="4" y="6" width="56" height="52" rx="10" fill="#3e63dd" opacity="0.12"/>
+  <rect x="4" y="6" width="56" height="52" rx="10" fill="none" stroke="#3e63dd" stroke-width="3"/>
+  <rect x="13" y="15" width="10" height="34" rx="3" fill="#3e63dd"/>
+  <rect x="27" y="15" width="10" height="22" rx="3" fill="#8e4ec6"/>
+  <rect x="41" y="15" width="10" height="28" rx="3" fill="#d9822b"/>
+</svg>
