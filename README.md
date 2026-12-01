@@ -115,7 +115,10 @@ plugin_manager install_bundle target="D:\tools\dsh-lite-kanban"
 ```powershell
 node --check index.js
 node --check client.js
+npm test
 ```
+
+`npm test` 运行 `test/smoke.mjs`：用临时目录 + stub ctx 验证 v1 数据迁移、「需确认」标记、权限规范化与继承、级联删除、`.bak` 恢复，不依赖 DSH 运行时。
 
 ## 已知限制
 
