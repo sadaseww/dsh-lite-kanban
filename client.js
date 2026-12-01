@@ -47,6 +47,16 @@ window.__ModuleLoader__.load({
       normal: { label: '普通', color: '#8e4ec6' },
       relaxed: { label: '轻松', color: '#3e63dd' },
     }
+    const PERMISSION_OPTIONS = [
+      { value: 'workspace-write', label: '工作区可写（默认）' },
+      { value: 'read-only', label: '只读' },
+      { value: 'danger-full-access', label: '完全访问' },
+    ]
+    const DEFAULT_TASK_PERMISSION = 'workspace-write'
+
+    function permissionLabel(value) {
+      return PERMISSION_OPTIONS.find(item => item.value === value)?.label || String(value ?? '')
+    }
 
     const STYLES = `
 .dlk-root {
@@ -178,6 +188,11 @@ body[data-ds-dark-theme] .dlk-root {
 .dlk-error-text { font-size: 12px; color: #dc2626; }
 .dlk-banner { border-radius: 8px; padding: 9px 11px; font-size: 12px; line-height: 1.5; background: var(--dlk-inset); color: var(--dlk-muted); }
 .dlk-banner-warn { background: rgba(217, 130, 43, 0.1); color: #b56a1f; }
+.dlk-search { width: 180px; }
+.dlk-attn {
+  color: #b56a1f; background: rgba(217, 130, 43, 0.12);
+  border: 1px solid rgba(217, 130, 43, 0.28); border-radius: 999px; padding: 0 8px;
+}
 .dlk-section-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
 .dlk-section-title { font-size: 12.5px; font-weight: 600; }
 .dlk-columns { display: flex; gap: 10px; align-items: stretch; }
@@ -351,6 +366,26 @@ body[data-ds-dark-theme] .dlk-root {
         provider: found.provider,
         model: found.model,
         ...(found.reasoningEffort ? { reasoningEffort: found.reasoningEffort } : {}),
+      }
+    }
+
+    // 已保存的模型若不在当前清单（模型下线 / 清单加载失败），用独立选项占位，
+    // 避免编辑时被静默清空；提交前会拦截并要求重新选择或清空。
+    const STALE_MODEL_KEY = '__dlk_stale_model__'
+
+    function modelLabel(model, options) {
+      if (model === null || model === undefined) return ''
+      const found = options.find(item => item.provider === model.provider && item.model === model.model)
+      return found?.label || ((model.provider || '未知') + ' / ' + (model.model || '未知'))
+    }
+
+    function modelOptionState(model, options) {
+      if (model === null || model === undefined) return { key: '', staleLabel: '' }
+      const found = options.find(item => item.provider === model.provider && item.model === model.model)
+      if (found !== undefined) return { key: found.key, staleLabel: '' }
+      return {
+        key: STALE_MODEL_KEY,
+        staleLabel: '已保存：' + (model.provider || '未知') + ' / ' + (model.model || '未知') + '（不在当前模型清单）',
       }
     }
 
@@ -553,7 +588,12 @@ body[data-ds-dark-theme] .dlk-root {
       const [granularity, setGranularity] = useState(requirement?.granularity || 'project')
       const [urgency, setUrgency] = useState('normal')
       const [modelKey, setModelKey] = useState(modelOptionOf(requirement?.model, modelOptions))
+      const taskModelState = modelOptionState(requirement?.taskModel, modelOptions)
+      const reviewModelState = modelOptionState(requirement?.reviewModel, modelOptions)
+      const [taskModelKey, setTaskModelKey] = useState(taskModelState.key)
+      const [reviewModelKey, setReviewModelKey] = useState(reviewModelState.key)
       const [autoStart, setAutoStart] = useState(requirement?.autoStart === true)
+      const [permission, setPermission] = useState(requirement?.permission || DEFAULT_TASK_PERMISSION)
       const [createBranch, setCreateBranch] = useState(requirement?.createBranch === true)
       const [scheduleAt, setScheduleAt] = useState(toLocalInput(requirement?.scheduleAt))
       const [busy, setBusy] = useState(false)
@@ -580,6 +620,27 @@ body[data-ds-dark-theme] .dlk-root {
         }
       }
 
+      const renderModelSelect = (value, onChange, state) => h(
+        'select',
+        { className: 'dlk-select', value, onChange: event => onChange(event.target.value) },
+        [
+          h('option', { key: 'empty', value: '' }, '未指定（按默认继承）'),
+          ...modelOptions
+            .filter(option => option.key !== '')
+            .map(option => h('option', { key: option.key, value: option.key }, option.label)),
+          state.staleLabel === ''
+            ? null
+            : h('option', { key: STALE_MODEL_KEY, value: STALE_MODEL_KEY }, state.staleLabel),
+        ],
+      )
+
+      const modelSelectionError = (key, label) => {
+        if (key === '') return ''
+        if (key === STALE_MODEL_KEY) return label + '已不在当前模型清单中，请重新选择或留空'
+        if (!modelOptions.some(option => option.key === key)) return label + '不在当前可选模型清单中，请重新选择或留空'
+        return ''
+      }
+
       const submit = async event => {
         event.preventDefault()
         if (busy) return
@@ -589,6 +650,16 @@ body[data-ds-dark-theme] .dlk-root {
         }
         if (projectId === '') {
           setError('请选择项目')
+          return
+        }
+        const taskModelError = modelSelectionError(taskModelKey, '任务卡模型')
+        if (taskModelError !== '') {
+          setError(taskModelError)
+          return
+        }
+        const reviewModelError = modelSelectionError(reviewModelKey, 'review 卡模型')
+        if (reviewModelError !== '') {
+          setError(reviewModelError)
           return
         }
         setBusy(true)
@@ -615,6 +686,9 @@ body[data-ds-dark-theme] .dlk-root {
             granularity,
             urgency,
             model: modelFromOption(modelKey, modelOptions),
+            taskModel: modelFromOption(taskModelKey, modelOptions),
+            reviewModel: modelFromOption(reviewModelKey, modelOptions),
+            permission,
             autoStart,
             scheduleAt: scheduleIso,
           }
@@ -699,11 +773,28 @@ body[data-ds-dark-theme] .dlk-root {
             { className: 'dlk-select', value: modelKey, onChange: event => setModelKey(event.target.value) },
             modelOptions.map(option => h('option', { key: option.key, value: option.key }, option.label)),
           )),
+          h('div', { className: 'dlk-field' },
+            h('span', null, '模型选择（选填）'),
+            h('div', { className: 'dlk-row' },
+              h(Field, { label: '任务卡模型' }, renderModelSelect(taskModelKey, setTaskModelKey, taskModelState)),
+              h(Field, { label: 'review 卡模型' }, renderModelSelect(reviewModelKey, setReviewModelKey, reviewModelState)),
+            ),
+            h('span', { className: 'dlk-sub' },
+              '均留空则按默认继承：任务卡模型用于未单独指定模型的任务卡；review 卡模型用于自动生成的审查卡。'),
+          ),
           h(Field, { label: '任务拆分粒度' }, h(
             'select',
             { className: 'dlk-select', value: granularity, onChange: event => setGranularity(event.target.value) },
             GRANULARITY_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)),
           )),
+          h(Field, { label: '任务会话权限' },
+            h('select', {
+              className: 'dlk-select', value: permission,
+              onChange: event => setPermission(event.target.value),
+            }, PERMISSION_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label))),
+            h('span', { className: 'dlk-sub' },
+              '仅影响之后启动的任务会话；任务卡可单独覆盖。工作区可写不允许越出项目目录，完全访问请仅在明确需要时选择。'),
+          ),
           h(
             'div',
             { className: 'dlk-row dlk-row-wrap' },
@@ -752,6 +843,7 @@ body[data-ds-dark-theme] .dlk-root {
       const [document, setDocument] = useState(initialDraft?.document || '')
       const [projectId, setProjectId] = useState(initialDraft?.projectId || requirement.projectId || '')
       const [urgency, setUrgency] = useState('normal')
+      const [permission, setPermission] = useState(requirement.permission || DEFAULT_TASK_PERMISSION)
       const [modelKey, setModelKey] = useState('')
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
@@ -781,6 +873,7 @@ body[data-ds-dark-theme] .dlk-root {
             ...(draftId ? { draftId } : {}),
             title: title.trim(), description, document, urgency,
             projectId,
+            permission,
             model: modelFromOption(modelKey, modelOptions),
           })
           onSaved()
@@ -840,6 +933,11 @@ body[data-ds-dark-theme] .dlk-root {
             h('option', { value: 'urgent' }, '紧急'),
             h('option', { value: 'normal' }, '普通'),
             h('option', { value: 'relaxed' }, '轻松'),
+          )),
+          h(Field, { label: '任务会话权限' }, h(
+            'select',
+            { className: 'dlk-select', value: permission, onChange: event => setPermission(event.target.value) },
+            PERMISSION_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)),
           )),
           h(Field, { label: '任务模型' }, h(
             'select',
@@ -905,6 +1003,7 @@ body[data-ds-dark-theme] .dlk-root {
       const [urgency, setUrgency] = useState(task.urgency || 'normal')
       const [projectId, setProjectId] = useState(task.projectId || requirement?.projectId || '')
       const [blockedBy, setBlockedBy] = useState(Array.isArray(task.blockedBy) ? task.blockedBy : [])
+      const [permission, setPermission] = useState(task.permission || requirement?.permission || DEFAULT_TASK_PERMISSION)
       const [modelKey, setModelKey] = useState(modelOptionOf(task.model, modelOptions))
       const [busy, setBusy] = useState(false)
       const [notice, setNotice] = useState('')
@@ -917,6 +1016,7 @@ body[data-ds-dark-theme] .dlk-root {
         setUrgency(task.urgency || 'normal')
         setProjectId(task.projectId || requirement?.projectId || '')
         setBlockedBy(Array.isArray(task.blockedBy) ? task.blockedBy : [])
+        setPermission(task.permission || requirement?.permission || DEFAULT_TASK_PERMISSION)
         setModelKey(modelOptionOf(task.model, modelOptions))
       }, [task.id, task.version])
 
@@ -949,6 +1049,7 @@ body[data-ds-dark-theme] .dlk-root {
         }
         run(() => post('/tasks/' + encodeURIComponent(task.id) + '/update', {
           title: title.trim(), description, document, urgency, blockedBy, projectId,
+          permission,
           model: modelFromOption(modelKey, modelOptions), ifVersion: task.version,
         }), '已保存')
       }
@@ -1004,6 +1105,10 @@ body[data-ds-dark-theme] .dlk-root {
               : null,
           ),
           task.sessionError ? h('div', { className: 'dlk-error-text' }, '会话错误：' + task.sessionError) : null,
+          task.needsAttention
+            ? h('div', { className: 'dlk-banner dlk-banner-warn', style: { marginTop: 8 } },
+              '需确认：' + task.needsAttention.reason + (task.sessionError ? '；可点「开始执行」重跑或手动标记完成。' : '。'))
+            : null,
           task.status === 'done'
             ? h('div', { className: 'dlk-banner', style: { marginTop: 8 } },
               '需要调整？到需求会话提出调整内容，它会直接发送到本任务会话并重开此卡。')
@@ -1026,6 +1131,15 @@ body[data-ds-dark-theme] .dlk-root {
             h('option', { value: 'urgent' }, '紧急'),
             h('option', { value: 'normal' }, '普通'),
             h('option', { value: 'relaxed' }, '轻松'),
+          )),
+          h(Field, { label: '任务会话权限' }, h(
+            'select',
+            {
+              className: 'dlk-select', value: permission,
+              disabled: task.status !== 'pending',
+              onChange: event => setPermission(event.target.value),
+            },
+            PERMISSION_OPTIONS.map(option => h('option', { key: option.value, value: option.value }, option.label)),
           )),
           h(Field, { label: '所属项目' }, h(
             'select',
@@ -1373,7 +1487,9 @@ body[data-ds-dark-theme] .dlk-root {
           ),
           task.sessionId ? h('span', { title: '会话 ' + task.sessionId }, '会话 ' + task.sessionId.slice(0, 6)) : null,
           projectName ? h('span', { title: '执行项目 ' + projectName }, projectName) : null,
+          task.permission ? h('span', { title: '会话权限 ' + permissionLabel(task.permission) }, permissionLabel(task.permission)) : null,
           (dependencies ?? []).length > 0 ? h('span', { title: '前置任务 ' + (dependencies ?? []).length }, '依赖 ' + (dependencies ?? []).length) : null,
+          task.needsAttention ? h('span', { className: 'dlk-attn', title: task.needsAttention.reason }, '需确认') : null,
           task.sessionError ? h('span', { style: { color: '#dc2626' } }, '会话异常') : null,
         ),
         expanded
@@ -1409,18 +1525,21 @@ body[data-ds-dark-theme] .dlk-root {
       const [toast, setToast] = useState(null)
       const [busyAction, setBusyAction] = useState('')
       const [models, setModels] = useState([{ key: '', label: '跟随默认模型', provider: '', model: '', reasoningEffort: '' }])
+      const [search, setSearch] = useState('')
+
+      const loadModels = useCallback(async () => {
+        try {
+          const catalog = await get('/models')
+          const options = modelOptionsFromCatalog(catalog)
+          if (options.length > 1) setModels(options)
+        } catch {
+          // 模型目录取不到时只保留“跟随默认”；用户可点「刷新模型」重试
+        }
+      }, [])
 
       useEffect(() => {
-        let alive = true
-        get('/models')
-          .then(catalog => {
-            if (!alive) return
-            const options = modelOptionsFromCatalog(catalog)
-            if (options.length > 1) setModels(options)
-          })
-          .catch(() => { /* 模型目录取不到时只保留“跟随默认” */ })
-        return () => { alive = false }
-      }, [])
+        loadModels()
+      }, [loadModels])
 
       const showToast = useCallback((message, kind = 'error') => {
         setToast({ message, kind, at: Date.now() })
@@ -1432,7 +1551,12 @@ body[data-ds-dark-theme] .dlk-root {
         return () => clearTimeout(timer)
       }, [toast])
 
-      const requirements = state?.requirements ?? []
+      const requirements = (state?.requirements ?? []).filter(item => {
+        const keyword = search.trim().toLowerCase()
+        if (keyword === '') return true
+        return [item.title, item.description, item.document]
+          .some(text => String(text ?? '').toLowerCase().includes(keyword))
+      })
       const tasks = state?.tasks ?? []
       const projects = state?.projects ?? []
 
@@ -1483,6 +1607,10 @@ body[data-ds-dark-theme] .dlk-root {
           ? '跟随默认模型'
           : models.find(item => item.provider === selected.model.provider && item.model === selected.model.model)?.label
             || (selected.model.provider + ' / ' + selected.model.model)
+      const selectedTaskModelLabel = selected === null ? ''
+        : selected.taskModel ? modelLabel(selected.taskModel, models) : '未指定（按默认继承）'
+      const selectedReviewModelLabel = selected === null ? ''
+        : selected.reviewModel ? modelLabel(selected.reviewModel, models) : '未指定（按默认继承）'
 
       const runAction = useCallback(async (name, action, successText) => {
         setBusyAction(name)
@@ -1524,6 +1652,7 @@ body[data-ds-dark-theme] .dlk-root {
 
       const activeCount = requirements.filter(item => item.phase !== 'passed').length
       const taskDoneCount = normalTasks.filter(task => task.status === 'done').length
+      const attentionTasks = normalTasks.filter(task => task.needsAttention)
 
       return h(
         'div',
@@ -1541,6 +1670,11 @@ body[data-ds-dark-theme] .dlk-root {
             h('span', { className: 'dlk-live-dot' }),
             live ? '实时同步' : '连接中…',
           ),
+          h('input', {
+            className: 'dlk-input dlk-search', value: search, placeholder: '搜索需求…',
+            onChange: event => setSearch(event.target.value),
+          }),
+          h('button', { className: 'dlk-btn', onClick: loadModels, title: '重新拉取模型目录' }, '刷新模型'),
           h('button', { className: 'dlk-btn', onClick: refresh }, '刷新'),
           h('button', { className: 'dlk-btn dlk-btn-primary', onClick: () => setShowCreate(true) }, '+ 新建需求'),
         ),
@@ -1617,22 +1751,44 @@ body[data-ds-dark-theme] .dlk-root {
                     h('button', { className: 'dlk-btn dlk-btn-sm', onClick: () => setShowEdit(true) }, '编辑'),
                     h('button', {
                       className: 'dlk-btn dlk-btn-sm dlk-btn-danger',
-                      disabled: busyAction === 'delete-req' || normalTasks.length > 0,
-                      title: normalTasks.length > 0 ? '需求下仍有任务卡' : '删除需求',
+                      disabled: busyAction === 'delete-req',
+                      title: normalTasks.length > 0 ? '连同任务卡一起删除' : '删除需求',
                       onClick: () => {
-                        if (!window.confirm('删除需求「' + selected.title + '」？')) return
-                        runAction('delete-req', () => post('/requirements/' + encodeURIComponent(selected.id) + '/delete', { ifVersion: selected.version }), '需求已删除')
+                        const message = normalTasks.length > 0
+                          ? '需求「' + selected.title + '」下有 ' + normalTasks.length + ' 张任务卡，删除会连同任务卡一起删除。确认？'
+                          : '删除需求「' + selected.title + '」？'
+                        if (!window.confirm(message)) return
+                        runAction('delete-req', () => post('/requirements/' + encodeURIComponent(selected.id) + '/delete', {
+                          ifVersion: selected.version,
+                          withTasks: normalTasks.length > 0,
+                        }), '需求已删除')
                       },
                     }, '删除'),
                   ),
                   h('div', { className: 'dlk-meta' },
                     h('span', null, '项目：' + projectTitle(projects, selected.projectId)),
                     h('span', null, '拆分粒度：' + (GRANULARITY_OPTIONS.find(item => item.value === selected.granularity)?.label || '按项目/端')),
+                    h('span', { title: '该需求下新建任务卡的默认会话权限' },
+                      '任务权限：' + permissionLabel(selected.permission || DEFAULT_TASK_PERMISSION)),
                     h('span', null, '模型：' + selectedModelLabel),
+                    h('span', { title: '该需求下任务卡未单独指定模型时使用；留空按默认继承' },
+                      '任务卡模型：' + selectedTaskModelLabel),
+                    h('span', { title: '自动生成的 review 卡使用；留空按默认继承' },
+                      'review 卡模型：' + selectedReviewModelLabel),
                     h('span', null, selected.autoStart ? '拆卡后自动开始' : '手动开始任务'),
                     h('span', null, selected.scheduleAt && selected.scheduleAt > 0
-                      ? '定时：' + fmtTime(selected.scheduleAt) + (selected.scheduleFiredAt ? '（已触发）' : '')
+                      ? '定时：' + fmtTime(selected.scheduleAt) + (selected.scheduleFiredAt ? '（已触发）' : '（待触发）')
                       : '未设定时'),
+                    selected.scheduleAt && selected.scheduleAt > 0 && !selected.scheduleFiredAt
+                      ? h('button', {
+                        className: 'dlk-btn dlk-btn-sm',
+                        disabled: busyAction === 'clear-schedule',
+                        title: '取消尚未触发的定时',
+                        onClick: () => runAction('clear-schedule',
+                          () => post('/requirements/' + encodeURIComponent(selected.id) + '/update', { ifVersion: selected.version, scheduleAt: '' }),
+                          '已取消定时'),
+                      }, '取消定时')
+                      : null,
                     selected.branch ? h('span', null, '分支：' + selected.branch) : null,
                     h('span', null, '版本 v' + selected.version),
                     h('span', null, '创建 ' + fmtTime(selected.createdAt)),
@@ -1650,6 +1806,14 @@ body[data-ds-dark-theme] .dlk-root {
                   ),
                   selected.sessionError
                     ? h('div', { className: 'dlk-error-text', style: { marginTop: 8 } }, '需求会话错误：' + selected.sessionError)
+                    : null,
+                  selected.scheduleError
+                    ? h('div', { className: 'dlk-error-text', style: { marginTop: 8 } }, '定时触发失败（已尝试 ' + (selected.scheduleAttempts || 0) + ' 次）：' + selected.scheduleError)
+                    : null,
+                  attentionTasks.length > 0
+                    ? h('div', { className: 'dlk-banner dlk-banner-warn', style: { marginTop: 8 } },
+                      attentionTasks.length + ' 张任务卡需确认：' + attentionTasks.map(task => task.title).join('、')
+                      + '。会话已结束但任务未完成（或结束异常）；打开任务卡确认后，可点「重新开始执行」重跑或手动标记完成。')
                     : null,
                   selected.description
                     ? h('div', { className: 'dlk-req-desc', style: { marginTop: 8 } }, selected.description)
