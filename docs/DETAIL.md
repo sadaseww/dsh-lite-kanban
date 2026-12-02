@@ -1,6 +1,6 @@
 # 需求任务看板 · 设计与实现细节
 
-> 版本 0.11.0。本文记录插件结构、数据模型、状态流转、HTTP/SSE 契约、会话编排与 Agent 工具。
+> 版本 0.11.1。本文记录插件结构、数据模型、状态流转、HTTP/SSE 契约、会话编排与 Agent 工具。
 
 ## 1. 目标与边界
 
@@ -188,6 +188,7 @@ window.__ModuleLoader__.load({
 - 统一 `liteboard_` 前缀，避免与 `taskboard_*` 冲突。
 - 读接口返回文本摘要；写接口要求 `ifVersion` 防止覆盖。
 - `liteboard_create_requirement` 会真实创建需求会话（只读），可传 `granularity`、需求会话模型 `modelProvider`/`modelName`、任务卡模型 `taskModelProvider`/`taskModelName`/`taskModelReasoningEffort`、review 卡模型 `reviewModelProvider`/`reviewModelName`/`reviewModelReasoningEffort`；需求级模型参数 provider 与 model 必须同时提供，只传一个会报错，两个都传空字符串表示清空。`liteboard_update_requirement` 写需求文档/粒度/三类模型；`liteboard_save_task_drafts` 写拆卡草稿（每项可带 `projectId`）；`liteboard_split_tasks` 按草稿直接拆卡（可传 `draftIds`，需求未完成会自动完成），任务卡默认继承需求 `taskModel`；`liteboard_create_task` 可用 `draftId` 从草稿拆卡、可带 `blockedBy` / `projectId`；`liteboard_update_task` 写任务文档、前置依赖与项目；`liteboard_adjust_task` 把调整内容发回任务会话；`liteboard_review_submit` 用于审查会话写回结论。
+- 需求/任务说明统一走 `content` 参数（`liteboard_create_requirement` / `liteboard_update_requirement` / `liteboard_create_task` / `liteboard_update_task`）：参数若叫 `description` 会与 function calling 顶层的 `description` 字段撞名，桥接层把参数定义对象当成 description 后上游校验报 `not of type "string"`；旧 `description` 入参仍兼容。
 
 ## 7. 主题与样式
 

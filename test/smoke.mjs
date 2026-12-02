@@ -94,6 +94,22 @@ const registry = { prefix: null }
 const { ctx, tools } = makeCtx(registry)
 mod.apply(ctx)
 
+// 0) 工具 schema 不能有顶层 description 参数：与 function calling 顶层的 description 字段撞名，
+//    桥接层会把参数定义对象当成 description，导致上游校验报 "not of type string"。
+for (const [name, definition] of tools) {
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(definition.parameters ?? {}, 'description'),
+    false,
+    `${name} 的 parameters 不应包含顶层 description 参数`,
+  )
+}
+for (const name of ['liteboard_create_requirement', 'liteboard_update_requirement', 'liteboard_create_task', 'liteboard_update_task']) {
+  assert.ok(
+    Object.prototype.hasOwnProperty.call(tools.get(name).parameters ?? {}, 'content'),
+    `${name} 应使用 content 参数承载说明`,
+  )
+}
+
 const listRequirements = async () => tools.get('liteboard_list_requirements').execute({})
 const getRequirement = async id => tools.get('liteboard_get_requirement').execute({ id })
 const createRequirement = async input => tools.get('liteboard_create_requirement').execute(input)
@@ -109,12 +125,13 @@ assert.match(oldDetail, /权限: read-only/, '任务权限应被保留')
 
 // 2) 创建需求（只读权限、未来定时）并拆任务：任务继承需求权限
 const created = await createRequirement({
-  title: '阶段性需求', projectId: 'p1', description: '冒烟测试', granularity: 'project',
+  title: '阶段性需求', projectId: 'p1', content: '冒烟测试', granularity: 'project',
   permission: 'read-only', scheduleAt: new Date(Date.now() + 3600_000).toISOString(),
 })
 const createdId = created.match(/已创建需求\s+([\w-]+?)\s*（/) ?.[1] ?? created.match(/(r[\w-]{6,})/)?.[1]
 assert.ok(createdId, '创建需求应返回 id：' + created)
-await createTask({ requirementId: createdId, title: '子任务一', description: '做点事', permission: 'read-only' })
+assert.match(await getRequirement(createdId), /冒烟测试/, 'content 参数应写入需求说明')
+await createTask({ requirementId: createdId, title: '子任务一', content: '做点事', permission: 'read-only' })
 
 // 3) 非法权限被拒绝
 await assert.rejects(

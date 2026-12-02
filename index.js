@@ -2120,7 +2120,7 @@ export function apply(ctx) {
       output: TEXT_OUTPUT,
       parameters: {
         title: { type: 'string', required: true, description: '需求标题（1..200 字符）。' },
-        description: { type: 'string', description: '需求说明（≤5000 字符）。' },
+        content: { type: 'string', description: '需求说明（≤5000 字符）。' },
         projectId: { type: 'string', required: true, description: '所属项目（DSH workspace id）。' },
         granularity: { type: 'string', description: '任务拆分粒度：none（不拆）| project（按项目/端）| module（按模块）| fine（按功能点）；默认 project。' },
         urgency: { type: 'string', description: '紧急度：urgent | normal | relaxed。' },
@@ -2140,6 +2140,10 @@ export function apply(ctx) {
       },
       async execute(args = {}) {
         const body = { ...args }
+        if (body.content !== undefined) {
+          body.description = body.content
+          delete body.content
+        }
         if (args.modelProvider !== undefined && args.modelName !== undefined) {
           body.model = { provider: args.modelProvider, model: args.modelName }
         }
@@ -2160,7 +2164,7 @@ export function apply(ctx) {
         id: { type: 'string', required: true, description: '需求 id。' },
         ifVersion: { type: 'number', description: '需求当前版本号；省略时按最新版本处理。' },
         title: { type: 'string', description: '新标题（1..200 字符）。' },
-        description: { type: 'string', description: '新需求说明（≤5000 字符）。' },
+        content: { type: 'string', description: '新需求说明（≤5000 字符）。' },
         document: { type: 'string', description: '需求文档，Markdown/纯文本（≤20000 字符）。' },
         granularity: { type: 'string', description: '任务拆分粒度：none（不拆）| project（按项目/端）| module（按模块）| fine（按功能点）。' },
         permission: { type: 'string', description: '任务会话权限：read-only | workspace-write（默认）| danger-full-access。' },
@@ -2180,7 +2184,8 @@ export function apply(ctx) {
         const current = findRequirement(store.snapshot(), args.id)
         const body = { ifVersion: args.ifVersion === undefined ? current.version : args.ifVersion }
         if (args.title !== undefined) body.title = args.title
-        if (args.description !== undefined) body.description = args.description
+        if (args.content !== undefined) body.description = args.content
+        else if (args.description !== undefined) body.description = args.description
         if (args.document !== undefined) body.document = args.document
         if (args.granularity !== undefined) body.granularity = args.granularity
         if (args.permission !== undefined) body.permission = args.permission
@@ -2284,7 +2289,7 @@ export function apply(ctx) {
         requirementId: { type: 'string', required: true, description: '需求 id。' },
         draftId: { type: 'string', description: '需求会话产出的任务拆卡草稿 id；填写后标题/说明/文档默认取草稿内容。' },
         title: { type: 'string', description: '任务标题；使用 draftId 时可省略。' },
-        description: { type: 'string', description: '任务说明。' },
+        content: { type: 'string', description: '任务说明。' },
         document: { type: 'string', description: '任务文档：拆出来后可直接领取执行的内容（≤20000 字符）。' },
         projectId: { type: 'string', description: '任务所属项目 id；省略表示需求所属项目。' },
         urgency: { type: 'string', description: '紧急度：urgent | normal | relaxed。' },
@@ -2295,6 +2300,10 @@ export function apply(ctx) {
       },
       async execute(args = {}) {
         const body = { ...args }
+        if (body.content !== undefined) {
+          body.description = body.content
+          delete body.content
+        }
         if (args.modelProvider !== undefined && args.modelName !== undefined) {
           body.model = { provider: args.modelProvider, model: args.modelName }
         }
@@ -2311,7 +2320,7 @@ export function apply(ctx) {
         id: { type: 'string', required: true, description: '任务卡 id。' },
         ifVersion: { type: 'number', description: '任务卡当前版本号；省略时按最新版本处理。' },
         title: { type: 'string', description: '新标题（1..200 字符）。' },
-        description: { type: 'string', description: '新任务说明（≤5000 字符）。' },
+        content: { type: 'string', description: '新任务说明（≤5000 字符）。' },
         document: { type: 'string', description: '任务文档，Markdown/纯文本（≤20000 字符）。' },
         projectId: { type: 'string', description: '任务所属项目 id；只有待执行的任务卡可以更换。' },
         urgency: { type: 'string', description: '紧急度：urgent | normal | relaxed。' },
@@ -2326,6 +2335,10 @@ export function apply(ctx) {
         const body = {
           ...args,
           ifVersion: args.ifVersion === undefined ? current.version : args.ifVersion,
+        }
+        if (body.content !== undefined) {
+          body.description = body.content
+          delete body.content
         }
         if (args.modelProvider !== undefined || args.modelName !== undefined) {
           body.model = args.modelProvider && args.modelName
