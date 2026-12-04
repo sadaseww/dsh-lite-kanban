@@ -94,11 +94,17 @@ const registry = { prefix: null }
 const { ctx, tools } = makeCtx(registry)
 mod.apply(ctx)
 
-// 0) 工具 schema 不能有顶层 description 参数：与 function calling 顶层的 description 字段撞名，
-//    桥接层会把参数定义对象当成 description，导致上游校验报 "not of type string"。
+// 0) parameters 必须是 DSH 的“属性名→属性 schema”参数表，不能预包成 JSON Schema：
+//    DSH 会用 parameterSchemaSpecToJsonSchema 编译参数表，预包会导致二次编译，
+//    上游报 "invalid JSON Schema in function parameters"。
 for (const [name, definition] of tools) {
+  const parameters = definition.parameters ?? {}
+  assert.equal(Array.isArray(parameters), false, `${name} 的 parameters 不能是数组`)
+  assert.equal(typeof parameters, 'object', `${name} 的 parameters 必须是属性表对象`)
+  assert.equal(parameters.type, undefined, `${name} 的 parameters 不能预包成 JSON Schema`)
+  assert.equal(parameters.properties, undefined, `${name} 的 parameters 不能预包成 JSON Schema`)
   assert.equal(
-    Object.prototype.hasOwnProperty.call(definition.parameters ?? {}, 'description'),
+    Object.prototype.hasOwnProperty.call(parameters, 'description'),
     false,
     `${name} 的 parameters 不应包含顶层 description 参数`,
   )

@@ -2037,6 +2037,10 @@ export function apply(ctx) {
 
   const registerTools = () => {
     const tools = []
+    // parameters 必须是 DSH 的“属性名→属性 schema”参数表（属性上可带 required: true）。
+    // DSH 会用 parameterSchemaSpecToJsonSchema 统一编译，不能再预先包成
+    // { type: 'object', properties, required }，否则会被当成属性表二次编译而报
+    // “invalid JSON Schema in function parameters”。
     const register = definition => tools.push(ctx.tools.register(definition))
 
     register({
