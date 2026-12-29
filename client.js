@@ -411,7 +411,7 @@ body[data-ds-dark-theme] .dlk-root {
         refresh()
         const source = new EventSource(ROUTE + '/events')
         source.onopen = () => {
-          if (alive) setLive(true)
+          if (alive) { setLive(true); refresh() }
         }
         source.addEventListener('state', () => {
           if (alive) refresh()
@@ -438,7 +438,7 @@ body[data-ds-dark-theme] .dlk-root {
             if (!alive) return
             const requirements = Array.isArray(value?.requirements) ? value.requirements : []
             const tasks = Array.isArray(value?.tasks) ? value.tasks : []
-            const active = requirements.filter(item => item.phase !== 'passed').length
+            const active = requirements.filter(item => !['passed', 'no_split'].includes(item.phase)).length
               + tasks.filter(task => task.kind === 'normal' && task.status !== 'done').length
             setCount(active)
           } catch {
@@ -448,6 +448,7 @@ body[data-ds-dark-theme] .dlk-root {
         load()
         const source = new EventSource(ROUTE + '/events')
         source.addEventListener('state', load)
+        source.onopen = load
         source.onerror = () => {}
         return () => {
           alive = false
@@ -1522,7 +1523,7 @@ body[data-ds-dark-theme] .dlk-root {
         )
       }
 
-      const activeCount = requirements.filter(item => item.phase !== 'passed').length
+      const activeCount = requirements.filter(item => !['passed', 'no_split'].includes(item.phase)).length
       const taskDoneCount = normalTasks.filter(task => task.status === 'done').length
 
       return h(
@@ -1620,8 +1621,14 @@ body[data-ds-dark-theme] .dlk-root {
                       disabled: busyAction === 'delete-req' || normalTasks.length > 0,
                       title: normalTasks.length > 0 ? '需求下仍有任务卡' : '删除需求',
                       onClick: () => {
-                        if (!window.confirm('删除需求「' + selected.title + '」？')) return
-                        runAction('delete-req', () => post('/requirements/' + encodeURIComponent(selected.id) + '/delete', { ifVersion: selected.version }), '需求已删除')
+                        const note = selected.worktreePath ? '\n同时尝试清理工作树；未提交改动会保留。' : ''
+                        if (!window.confirm('删除需求「' + selected.title + '」？' + note)) return
+                        runAction('delete-req', async () => {
+                          const result = await post('/requirements/' + encodeURIComponent(selected.id) + '/delete', { ifVersion: selected.version })
+                          if (result?.worktreeCleanup?.startsWith('failed:')) {
+                            showToast('需求已删除，工作树清理失败（保留目录）：' + result.worktreeCleanup.slice(8), 'error')
+                          } else showToast('需求已删除', 'ok')
+                        })
                       },
                     }, '删除'),
                   ),

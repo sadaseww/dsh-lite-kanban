@@ -313,6 +313,7 @@ function ensureReviewTask(data, requirement, urgency = 'normal') {
     if (normal.length > 0 && last.epoch < requirement.completionEpoch) return 'review_pending'
     return 'changes_requested'
   }
+  if (last?.verdict === 'blocked' && last.epoch >= requirement.completionEpoch && normal.length > 0 && normal.every(task => task.status === 'done')) return 'blocked'
   if (normal.length === 0) return 'ready_to_split'
   if (normal.every(task => task.status === 'done')) return 'review_pending'
   return 'tasks'
@@ -339,24 +340,31 @@ class TaskStore {
 
   async load() {
     if (this.loaded) return
-    this.loaded = true
-    try {
-      const raw = await fs.readFile(this.file, 'utf8')
-      const parsed = JSON.parse(raw)
-      if (parsed?.version === 2 && Array.isArray(parsed.requirements) && Array.isArray(parsed.tasks)) {
+    if (this.loading) return this.loading
+    this.loading = (async () => {
+      try {
+        const raw = await fs.readFile(this.file, 'utf8')
+        const parsed = JSON.parse(raw)
+        if (parsed?.version !== 2 || !Array.isArray(parsed.requirements) || !Array.isArray(parsed.tasks)) {
+          throw new Error('不支持的数据文件结构')
+        }
         this.data = {
           requirements: parsed.requirements,
           tasks: parsed.tasks,
           sessionLinks: Array.isArray(parsed.sessionLinks) ? parsed.sessionLinks : [],
         }
         if (Number.isInteger(parsed.revision)) this.revision = parsed.revision
-      } else {
-        console.warn(`[dsh-lite-kanban] 数据文件为旧版结构（${this.file}），已按新模型重置，旧版数据不再迁移`)
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          throw httpError(503, '看板数据读取失败，已禁止写入以保护原文件：' + (error?.message ?? String(error)))
+        }
       }
-    } catch (error) {
-      if (error?.code !== 'ENOENT') {
-        console.warn(`[dsh-lite-kanban] 读取数据失败（${this.file}），将以空看板启动：`, error?.message ?? error)
-      }
+      this.loaded = true
+    })()
+    try {
+      await this.loading
+    } finally {
+      this.loading = undefined
     }
   }
 
@@ -377,8 +385,10 @@ class TaskStore {
   async run(mutator) {
     const job = async () => {
       await this.load()
-      const result = mutator(this.data)
-      await this.persist()
+      const next = structuredClone(this.data)
+      const result = mutator(next)
+      await this.persist(next)
+      this.data = next
       this.revision += 1
       this.emit()
       return structuredClone(result)
@@ -388,10 +398,10 @@ class TaskStore {
     return pending
   }
 
-  async persist() {
+  async persist(data) {
     await fs.mkdir(path.dirname(this.file), { recursive: true })
     const tmp = `${this.file}.${process.pid}.tmp`
-    const payload = { version: 2, revision: this.revision + 1, ...this.data }
+    const payload = { version: 2, revision: this.revision + 1, ...data }
     await fs.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8')
     await fs.rename(tmp, this.file)
   }
@@ -426,7 +436,9 @@ function readJsonBody(req) {
         return
       }
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid JSON object')
+        resolve(parsed)
       } catch {
         reject(httpError(400, '请求体不是合法 JSON'))
       }
@@ -496,6 +508,14 @@ function turnEndError(data) {
   return typeof message === 'string' && message.length > 0 ? message : '会话执行失败'
 }
 
+/** 兼容旧版 workspace.path 与新版 workspace 默认环境。 */
+function workspacePath(registry, workspace) {
+  if (workspace?.defaultEnvironmentId && typeof registry?.environments?.mainDirectory === 'function') {
+    return registry.environments.mainDirectory(workspace.defaultEnvironmentId) ?? ''
+  }
+  return workspace?.path ?? ''
+}
+
 /** 会话运行时：负责建会话、发首轮消息、结算与清理。 */
 class SessionRuntime {
   constructor(ctx, store) {
@@ -505,6 +525,7 @@ class SessionRuntime {
     this.disposed = false
     this.presetId = undefined
     this.presetReady = undefined
+    this.startingReviews = new Set()
   }
 
   get workspaceRegistry() {
@@ -512,15 +533,11 @@ class SessionRuntime {
   }
 
   projectPath(projectId) {
-    const workspace = this.workspaceRegistry?.get?.(projectId)
-    if (workspace?.path) return workspace.path
-    try {
-      const fallback = this.ctx.get('workingDirectory')?.defaultDirectory
-      if (typeof fallback === 'string' && fallback.length > 0) return fallback
-    } catch {
-      // 忽略
-    }
-    return process.cwd()
+    const registry = this.workspaceRegistry
+    const workspace = registry?.get?.(projectId)
+    const directory = workspacePath(registry, workspace)
+    if (typeof directory === 'string' && directory.trim() !== '') return directory
+    throw httpError(400, `项目不存在或没有工作目录：${projectId || '未指定'}`)
   }
 
   projectLabel(projectId) {
@@ -539,7 +556,7 @@ class SessionRuntime {
       if (Array.isArray(list)) {
         return list
           .filter(item => typeof item?.id === 'string' && item.id.length > 0)
-          .map(item => ({ id: item.id, title: typeof item.title === 'string' ? item.title : item.id, path: item.path ?? '' }))
+          .map(item => ({ id: item.id, title: typeof item.title === 'string' ? item.title : item.id, path: workspacePath(this.workspaceRegistry, item) }))
       }
     } catch {
       // 忽略
@@ -586,7 +603,7 @@ class SessionRuntime {
     return this.presetReady
   }
 
-  async createAgent({ sessionId, cwd, title, model: explicitModel }) {
+  async createAgent({ sessionId, projectId, cwd, title, model: explicitModel }) {
     const agents = this.ctx.agents
     if (agents === undefined || typeof agents.create !== 'function') {
       throw httpError(503, '会话服务（ctx.agents）不可用')
@@ -600,7 +617,7 @@ class SessionRuntime {
       ...(composition !== undefined ? { setup: composition.setup } : {}),
     })
     try {
-      const workspace = this.workspaceRegistry?.get?.(this.currentProjectId)
+      const workspace = this.workspaceRegistry?.get?.(projectId)
       if (typeof workspace?.attachSession === 'function') await workspace.attachSession(sessionId)
     } catch {
       // 会话挂载失败不影响运行
@@ -619,65 +636,80 @@ class SessionRuntime {
 
   /** 需求会话强制只读：只产出需求文档与拆卡草稿，不允许改代码。 */
   setSessionPermission(sessionId, permission) {
-    try {
-      const sessions = this.ctx.get('sessions')
-      const presets = this.ctx.get('permissionPresets')
-      const session = sessions?.get?.(sessionId)
-      if (session !== undefined && typeof presets?.set === 'function') presets.set(session, permission)
-    } catch {
-      // 权限服务不可用时退化为提示词约束
+    const sessions = this.ctx.get('sessions')
+    const presets = this.ctx.get('permissionPresets')
+    const session = sessions?.get?.(sessionId)
+    if (session === undefined || typeof presets?.set !== 'function') {
+      throw httpError(503, `无法设置会话权限（${permission}），已停止启动会话`)
+    }
+    presets.set(session, permission)
+    if (typeof presets.current === 'function' && presets.current(session) !== permission) {
+      throw httpError(503, `会话权限未生效（${permission}），已停止启动会话`)
     }
   }
 
   async startRequirement(requirementId) {
     const snapshot = this.store.snapshot()
     const requirement = findRequirement(snapshot, requirementId)
-    this.currentProjectId = requirement.projectId
     const sessionId = newId('s')
-    const cwd = requirement.worktreePath || this.projectPath(requirement.projectId)
+    const projectPath = this.projectPath(requirement.projectId)
+    const cwd = requirement.worktreePath || projectPath
     const title = `需求：${requirement.title}`
-    const handle = await this.createAgent({ sessionId, cwd, title, model: requirement.model ?? null })
-    this.setSessionPermission(sessionId, 'read-only')
-    await this.store.run(data => {
-      const current = findRequirement(data, requirementId)
-      if (current.sessionId) current.sessionHistory.push({ sessionId: current.sessionId, replacedAt: nowIso() })
-      current.sessionId = sessionId
-      current.status = 'running'
-      current.sessionError = ''
-      current.startedAt = current.startedAt || nowIso()
-      current.updatedAt = nowIso()
-      current.version += 1
-      data.sessionLinks.push({ sessionId, kind: 'requirement', requirementId, title, createdAt: nowIso() })
-    })
-    this.send(handle, {
-      framing: [
-        '[需求任务看板 · 需求会话]',
-        `需求：${requirement.title}`,
-        requirement.projectId ? `项目：${requirement.projectId}` : '',
-        `任务拆分粒度：${GRANULARITY_LABELS[requirement.granularity] ?? requirement.granularity ?? '按项目/端'}`,
-        '这是可多轮沟通的需求会话，并被强制设为只读：禁止修改任何代码或文件，只产出需求文档与任务拆卡草稿。',
-        requirement.granularity === 'none'
-          ? '本需求设置为「不拆任务」：不要保存拆卡草稿、不要拆任务卡；讨论稳定后只写需求文档，需求完成后直接通过。'
-          : requirement.granularity === 'module'
-            ? '拆卡要求：按模块拆分，每个可独立开发和验收的模块一张任务卡；标题写清模块名，不要按单个函数或单个接口拆。'
-            : requirement.granularity === 'fine'
-              ? '拆卡要求：按功能点拆分，每个可独立验收的功能点一张任务卡；标题写清功能点，不要按单个函数拆。'
-              : '拆卡要求：按项目/端拆分。一个前端、一个后端、一个 H5 等每个独立项目/端各自一张任务卡，不要把多个端混在一张卡里；每张卡在 projectId 写所属项目 id。可用项目见下方列表。',
-        this.projectList().length > 0
-          ? `可用项目（保存草稿时用 projectId 指定）：\n${this.projectList().map(item => `- ${item.id} | ${item.title}`).join('\n')}`
-          : '',
-        '讨论稳定后，先调用工具 liteboard_update_requirement 把最终需求文档写入 document 字段（界面也可编辑），后续拆任务卡以它为依据。',
-        requirement.granularity === 'none'
-          ? ''
-          : '再调用工具 liteboard_save_task_drafts 保存任务拆卡草稿：每项包含 title、projectId（可选，跨项目时必填）与可直接执行的 document；用户可在界面上直接拆卡。',
-        requirement.granularity === 'none'
-          ? ''
-          : '用户明确要求直接拆卡时，调用工具 liteboard_split_tasks 按草稿拆任务卡（会把需求自动标记完成；可传 draftIds 只拆部分）。不要用 liteboard_create_task 逐张建卡。',
-        '任务完成后若用户要求调整：先与用户确认调整内容，再调用工具 liteboard_adjust_task 把调整内容直接发送到对应任务会话。',
-        '需求是否完成由用户确认；除用户要求直接拆卡外，不要自行把需求标记完成。',
-      ].filter(Boolean).join('\n'),
-      body: requirement.description || `请先整体执行需求：${requirement.title}`,
-    })
+    const handle = await this.createAgent({ sessionId, projectId: requirement.projectId, cwd, title, model: requirement.model ?? null })
+    try {
+      this.setSessionPermission(sessionId, 'read-only')
+      await this.store.run(data => {
+        const current = findRequirement(data, requirementId)
+        if (current.sessionId) current.sessionHistory.push({ sessionId: current.sessionId, replacedAt: nowIso() })
+        current.sessionId = sessionId
+        current.status = 'running'
+        current.sessionError = ''
+        current.startedAt = current.startedAt || nowIso()
+        current.updatedAt = nowIso()
+        current.version += 1
+        data.sessionLinks.push({ sessionId, kind: 'requirement', requirementId, title, createdAt: nowIso() })
+      })
+      this.send(handle, {
+        framing: [
+          '[需求任务看板 · 需求会话]',
+          `需求：${requirement.title}`,
+          requirement.projectId ? `项目：${requirement.projectId}` : '',
+          `任务拆分粒度：${GRANULARITY_LABELS[requirement.granularity] ?? requirement.granularity ?? '按项目/端'}`,
+          '这是可多轮沟通的需求会话，并被强制设为只读：禁止修改任何代码或文件，只产出需求文档与任务拆卡草稿。',
+          requirement.granularity === 'none'
+            ? '本需求设置为「不拆任务」：不要保存拆卡草稿、不要拆任务卡；讨论稳定后只写需求文档，需求完成后直接通过。'
+            : requirement.granularity === 'module'
+              ? '拆卡要求：按模块拆分，每个可独立开发和验收的模块一张任务卡；标题写清模块名，不要按单个函数或单个接口拆。'
+              : requirement.granularity === 'fine'
+                ? '拆卡要求：按功能点拆分，每个可独立验收的功能点一张任务卡；标题写清功能点，不要按单个函数拆。'
+                : '拆卡要求：按项目/端拆分。一个前端、一个后端、一个 H5 等每个独立项目/端各自一张任务卡，不要把多个端混在一张卡里；每张卡在 projectId 写所属项目 id。可用项目见下方列表。',
+          this.projectList().length > 0
+            ? `可用项目（保存草稿时用 projectId 指定）：\n${this.projectList().map(item => `- ${item.id} | ${item.title}`).join('\n')}`
+            : '',
+          '讨论稳定后，先调用工具 liteboard_update_requirement 把最终需求文档写入 document 字段（界面也可编辑），后续拆任务卡以它为依据。',
+          requirement.granularity === 'none'
+            ? ''
+            : '再调用工具 liteboard_save_task_drafts 保存任务拆卡草稿：每项包含 title、projectId（可选，跨项目时必填）与可直接执行的 document；用户可在界面上直接拆卡。',
+          requirement.granularity === 'none'
+            ? ''
+            : '用户明确要求直接拆卡时，调用工具 liteboard_split_tasks 按草稿拆任务卡（会把需求自动标记完成；可传 draftIds 只拆部分）。不要用 liteboard_create_task 逐张建卡。',
+          '任务完成后若用户要求调整：先与用户确认调整内容，再调用工具 liteboard_adjust_task 把调整内容直接发送到对应任务会话。',
+          '需求是否完成由用户确认；除用户要求直接拆卡外，不要自行把需求标记完成。',
+        ].filter(Boolean).join('\n'),
+        body: requirement.description || `请先整体执行需求：${requirement.title}`,
+      })
+    } catch (error) {
+      this.disposeHandle(sessionId)
+      await this.store.run(data => {
+        const current = findRequirement(data, requirementId)
+        if (current.sessionId !== sessionId || current.status !== 'running') return
+        current.status = 'pending'
+        current.sessionError = (error?.message ?? String(error)).slice(0, 500)
+        current.updatedAt = nowIso()
+        current.version += 1
+      })
+      throw error
+    }
     return sessionId
   }
 
@@ -688,9 +720,9 @@ class SessionRuntime {
     if (task.kind !== 'normal') throw httpError(400, 'review 任务卡由系统启动')
     const taskProjectId = task.projectId || requirement.projectId
     const useRequirementWorktree = taskProjectId === requirement.projectId && Boolean(requirement.worktreePath)
-    this.currentProjectId = taskProjectId
     const sessionId = newId('s')
-    const cwd = useRequirementWorktree ? requirement.worktreePath : this.projectPath(taskProjectId)
+    const projectPath = this.projectPath(taskProjectId)
+    const cwd = useRequirementWorktree ? requirement.worktreePath : projectPath
     const title = `任务：${task.title}`
     // 先原子地把任务置为执行中，再做可能较慢的会话创建：避免自动串行在创建窗口内启动第二张卡。
     await this.store.run(data => {
@@ -705,8 +737,31 @@ class SessionRuntime {
     })
     let handle
     try {
-      handle = await this.createAgent({ sessionId, cwd, title, model: task.model ?? requirement.model ?? null })
+      handle = await this.createAgent({ sessionId, projectId: taskProjectId, cwd, title, model: task.model ?? requirement.model ?? null })
+      this.setSessionPermission(sessionId, 'danger-full-access')
+      await this.store.run(data => {
+        const current = findTask(data, taskId)
+        if (current.sessionId) current.sessionHistory.push({ sessionId: current.sessionId, replacedAt: nowIso() })
+        current.sessionId = sessionId
+        current.sessionError = ''
+        current.updatedAt = nowIso()
+        current.version += 1
+        data.sessionLinks.push({ sessionId, kind: 'task', requirementId: requirement.id, taskId, title, createdAt: nowIso() })
+      })
+      this.send(handle, {
+        framing: [
+          '[需求任务看板 · 任务会话]',
+          `所属需求：${requirement.title}`,
+          `任务卡：${task.title}`,
+          `执行项目：${this.projectLabel(taskProjectId)}（${taskProjectId}）`,
+          requirement.document ? `需求文档（拆卡依据，节选）：\n${String(requirement.document).slice(0, 6000)}` : '',
+          task.document ? `任务文档（本卡可执行内容）：\n${String(task.document).slice(0, 8000)}` : '',
+          '任务文档由会话产出与维护：需要补充时调用工具 liteboard_update_task 更新 document 字段；执行完成后调用工具 liteboard_complete_task。',
+        ].filter(Boolean).join('\n'),
+        body: task.document || task.description || `请执行任务：${task.title}`,
+      })
     } catch (error) {
+      this.disposeHandle(sessionId)
       await this.store.run(data => {
         const current = findTask(data, taskId)
         if (current.status !== 'running') return undefined
@@ -715,32 +770,9 @@ class SessionRuntime {
         current.sessionError = (error?.message ?? String(error)).slice(0, 500)
         current.updatedAt = nowIso()
         current.version += 1
-        return undefined
       })
       throw error
     }
-    this.setSessionPermission(sessionId, 'danger-full-access')
-    await this.store.run(data => {
-      const current = findTask(data, taskId)
-      if (current.sessionId) current.sessionHistory.push({ sessionId: current.sessionId, replacedAt: nowIso() })
-      current.sessionId = sessionId
-      current.sessionError = ''
-      current.updatedAt = nowIso()
-      current.version += 1
-      data.sessionLinks.push({ sessionId, kind: 'task', requirementId: requirement.id, taskId, title, createdAt: nowIso() })
-    })
-    this.send(handle, {
-      framing: [
-        '[需求任务看板 · 任务会话]',
-        `所属需求：${requirement.title}`,
-        `任务卡：${task.title}`,
-        `执行项目：${this.projectLabel(taskProjectId)}（${taskProjectId}）`,
-        requirement.document ? `需求文档（拆卡依据，节选）：\n${String(requirement.document).slice(0, 6000)}` : '',
-        task.document ? `任务文档（本卡可执行内容）：\n${String(task.document).slice(0, 8000)}` : '',
-        '任务文档由会话产出与维护：需要补充时调用工具 liteboard_update_task 更新 document 字段；执行完成后调用工具 liteboard_complete_task。',
-      ].filter(Boolean).join('\n'),
-      body: task.document || task.description || `请执行任务：${task.title}`,
-    })
     return sessionId
   }
 
@@ -755,45 +787,63 @@ class SessionRuntime {
     }
     const round = (requirement.latestReview?.round ?? 0) + 1
     const epoch = requirement.completionEpoch
-    this.currentProjectId = requirement.projectId
     const sessionId = newId('s')
-    const cwd = requirement.worktreePath || this.projectPath(requirement.projectId)
+    const projectPath = this.projectPath(requirement.projectId)
+    const cwd = requirement.worktreePath || projectPath
     const title = `审查：${requirement.title}`
-    const handle = await this.createAgent({ sessionId, cwd, title, model: requirement.model ?? null })
-    this.setSessionPermission(sessionId, 'workspace-write')
-    await this.store.run(data => {
-      const current = findRequirement(data, requirementId)
-      const currentReview = reviewTaskOf(data, requirementId)
-      currentReview.sessionId = sessionId
-      currentReview.status = 'running'
-      currentReview.sessionError = ''
-      currentReview.startedAt = currentReview.startedAt || nowIso()
-      currentReview.review = { ...(currentReview.review ?? {}), round, epoch, startedAt: nowIso() }
-      currentReview.updatedAt = nowIso()
-      currentReview.version += 1
-      current.updatedAt = nowIso()
-      current.version += 1
-      data.sessionLinks.push({ sessionId, kind: 'review', requirementId, taskId: currentReview.id, title, createdAt: nowIso() })
-    })
-    const taskLines = normal.map((task, index) => {
-      const document = task.document ? `\n   任务文档：${String(task.document).slice(0, 2000)}` : ''
-      return `${index + 1}. [${task.status}] ${task.title}\n   ${task.description || '（无描述）'}${document}`
-    }).join('\n')
-    this.send(handle, {
-      framing: [
-        '[需求任务看板 · 审查会话]',
-        `需求：${requirement.title}`,
-        '这是 review 任务卡会话：请审查需求下的全部任务卡成果。',
-        '必须调用工具 liteboard_review_submit 提交结论（verdict=pass|changes_requested|blocked）；界面上也提供提交入口。',
-      ].join('\n'),
-      body: [
-        requirement.description ? `需求说明：\n${requirement.description}` : '需求说明：（无）',
-        requirement.document ? `需求文档：\n${String(requirement.document).slice(0, 8000)}` : '需求文档：（无）',
-        '',
-        `第 ${round} 轮审查，任务清单：`,
-        taskLines,
-      ].join('\n'),
-    })
+    const handle = await this.createAgent({ sessionId, projectId: requirement.projectId, cwd, title, model: requirement.model ?? null })
+    try {
+      this.setSessionPermission(sessionId, 'workspace-write')
+      await this.store.run(data => {
+        const current = findRequirement(data, requirementId)
+        const currentReview = reviewTaskOf(data, requirementId)
+        const currentTasks = normalTasksOf(data, requirementId)
+        if (currentReview === undefined || current.status !== 'done' || current.completionEpoch !== epoch ||
+            currentTasks.length === 0 || currentTasks.some(task => task.status !== 'done')) {
+          throw httpError(409, '任务或需求状态已经变化，请重新发起审查')
+        }
+        currentReview.sessionId = sessionId
+        currentReview.status = 'running'
+        currentReview.sessionError = ''
+        currentReview.startedAt = currentReview.startedAt || nowIso()
+        currentReview.review = { ...(currentReview.review ?? {}), round, epoch, startedAt: nowIso() }
+        currentReview.updatedAt = nowIso()
+        currentReview.version += 1
+        current.updatedAt = nowIso()
+        current.version += 1
+        data.sessionLinks.push({ sessionId, kind: 'review', requirementId, taskId: currentReview.id, title, createdAt: nowIso() })
+      })
+      const taskLines = normal.map((task, index) => {
+        const document = task.document ? `\n   任务文档：${String(task.document).slice(0, 2000)}` : ''
+        return `${index + 1}. [${task.status}] ${task.title}\n   ${task.description || '（无描述）'}${document}`
+      }).join('\n')
+      this.send(handle, {
+        framing: [
+          '[需求任务看板 · 审查会话]',
+          `需求：${requirement.title}`,
+          '这是 review 任务卡会话：请审查需求下的全部任务卡成果。',
+          '必须调用工具 liteboard_review_submit 提交结论（verdict=pass|changes_requested|blocked）；界面上也提供提交入口。',
+        ].join('\n'),
+        body: [
+          requirement.description ? `需求说明：\n${requirement.description}` : '需求说明：（无）',
+          requirement.document ? `需求文档：\n${String(requirement.document).slice(0, 8000)}` : '需求文档：（无）',
+          '',
+          `第 ${round} 轮审查，任务清单：`,
+          taskLines,
+        ].join('\n'),
+      })
+    } catch (error) {
+      this.disposeHandle(sessionId)
+      await this.store.run(data => {
+        const current = reviewTaskOf(data, requirementId)
+        if (current?.sessionId !== sessionId || current.status !== 'running') return
+        current.status = 'pending'
+        current.sessionError = (error?.message ?? String(error)).slice(0, 500)
+        current.updatedAt = nowIso()
+        current.version += 1
+      })
+      throw error
+    }
     return { sessionId, round }
   }
 
@@ -804,7 +854,7 @@ class SessionRuntime {
     const requirement = findRequirement(snapshot, task.requirementId)
     const taskProjectId = task.projectId || requirement.projectId
     const useRequirementWorktree = taskProjectId === requirement.projectId && Boolean(requirement.worktreePath)
-    this.currentProjectId = taskProjectId
+    const projectPath = this.projectPath(taskProjectId)
     let handle
     let sessionId = task.sessionId
     if (sessionId) {
@@ -834,9 +884,9 @@ class SessionRuntime {
     }
     if (handle === undefined) {
       sessionId = newId('s')
-      const cwd = useRequirementWorktree ? requirement.worktreePath : this.projectPath(taskProjectId)
+      const cwd = useRequirementWorktree ? requirement.worktreePath : projectPath
       const title = `任务：${task.title}`
-      handle = await this.createAgent({ sessionId, cwd, title, model: task.model ?? requirement.model ?? null })
+      handle = await this.createAgent({ sessionId, projectId: taskProjectId, cwd, title, model: task.model ?? requirement.model ?? null })
       await this.store.run(data => {
         const current = findTask(data, taskId)
         if (current.sessionId) current.sessionHistory.push({ sessionId: current.sessionId, replacedAt: nowIso() })
@@ -1020,7 +1070,7 @@ class SessionRuntime {
     if (typeof timer.unref === 'function') timer.unref()
   }
 
-  async maybeTriggerReview(requirementId) {
+  async maybeTriggerReview(requirementId, { manual = false } = {}) {
     const snapshot = this.store.snapshot()
     const requirement = snapshot.requirements.find(item => item.id === requirementId && item.trashedAt === undefined)
     if (requirement === undefined || requirement.status !== 'done') return { started: false, reason: '需求尚未完成' }
@@ -1031,10 +1081,17 @@ class SessionRuntime {
     const normal = normalTasksOf(snapshot, requirementId)
     if (normal.length === 0) return { started: false, reason: '还没有任务卡' }
     if (normal.some(task => task.status !== 'done')) return { started: false, reason: '任务卡尚未全部完成' }
+    if (manual && normal.some(task => this.hasHandle(task.sessionId))) return { started: false, reason: '任务会话尚未结束' }
     const last = requirement.latestReview
     if (last?.verdict === 'pass' && last.epoch >= requirement.completionEpoch) return { started: false, reason: '本轮已审查通过' }
-    if (last != null && last.epoch >= requirement.completionEpoch) return { started: false, reason: '本轮已审查' }
-    return { started: true, ...(await this.startReview(requirementId)) }
+    if (!manual && last != null && last.epoch >= requirement.completionEpoch) return { started: false, reason: '本轮已审查' }
+    if (this.startingReviews.has(requirementId)) return { started: false, reason: '审查会话正在启动' }
+    this.startingReviews.add(requirementId)
+    try {
+      return { started: true, ...(await this.startReview(requirementId)) }
+    } finally {
+      this.startingReviews.delete(requirementId)
+    }
   }
 
   dispose() {
@@ -1109,6 +1166,10 @@ export function apply(ctx) {
         throw httpError(400, `草稿所属项目不存在：${draft.projectId}`)
       }
     }
+    const document = normalizeDocument(body.document)
+    const model = normalizeModel(body.model)
+    const scheduleAt = normalizeScheduleAt(body.scheduleAt)
+    const urgency = normalizeUrgency(body.urgency)
     const requirementId = newId('r')
     let branchInfo = { branch: '', baseBranch: '', worktreePath: '', createdBranch: false }
     if (normalizeAutoStart(body.createBranch)) {
@@ -1133,13 +1194,13 @@ export function apply(ctx) {
         id: requirementId,
         title,
         description,
-        document: normalizeDocument(body.document),
+        document,
         projectId,
         granularity,
         ...branchInfo,
-        model: normalizeModel(body.model),
+        model,
         autoStart: normalizeAutoStart(body.autoStart),
-        scheduleAt: normalizeScheduleAt(body.scheduleAt),
+        scheduleAt,
         scheduleFiredAt: null,
         status: 'pending',
         sessionId: '',
@@ -1159,7 +1220,7 @@ export function apply(ctx) {
         requirement.reviewTaskId = ''
         return { requirement, review: undefined }
       }
-      const review = ensureReviewTask(data, requirement, normalizeUrgency(body.urgency))
+      const review = ensureReviewTask(data, requirement, urgency)
       return { requirement, review }
     })
     const scheduledForFuture = created.requirement.scheduleAt !== null && created.requirement.scheduleAt > Date.now()
@@ -1347,6 +1408,7 @@ export function apply(ctx) {
 
   /** 定时执行：扫描到期需求，启动需求会话或接续依赖已满足的任务。 */
   const scanSchedules = async () => {
+    await store.load()
     const now = Date.now()
     const due = store.snapshot().requirements.filter(item =>
       item.trashedAt === undefined &&
@@ -1357,17 +1419,17 @@ export function apply(ctx) {
     for (const requirement of due) {
       if (requirement.status === 'running') continue
       try {
-        await store.run(data => {
+        const claimed = await store.run(data => {
           const current = findRequirement(data, requirement.id)
-          if (current.scheduleFiredAt) return undefined
+          if (current.scheduleFiredAt || current.status === 'running' || current.scheduleAt !== requirement.scheduleAt || current.scheduleAt > Date.now()) return null
           current.scheduleFiredAt = nowIso()
           current.updatedAt = nowIso()
           current.version += 1
-          return undefined
+          return current.status
         })
-        if (requirement.status === 'pending') {
+        if (claimed === 'pending') {
           await startRequirement(requirement.id)
-        } else if (requirement.status === 'done') {
+        } else if (claimed === 'done') {
           await autoStartEligibleTasks(requirement.id, { force: true })
         }
       } catch (error) {
@@ -1393,7 +1455,10 @@ export function apply(ctx) {
       requirement.version += 1
       return { task, requirementId: task.requirementId }
     })
-    try { await requireRuntime().maybeTriggerReview(result.requirementId) } catch { /* 自动触发失败不阻塞手动 */ }
+    try {
+      const activeRuntime = requireRuntime()
+      if (!activeRuntime.hasHandle(result.task.sessionId)) await activeRuntime.maybeTriggerReview(result.requirementId)
+    } catch { /* 自动触发失败不阻塞手动 */ }
     const requirement = store.snapshot().requirements.find(item => item.id === result.requirementId)
     return { task: result.task, requirementPhase: requirement ? requirementPhase(requirement, store.snapshot()) : undefined }
   }
@@ -1483,8 +1548,9 @@ export function apply(ctx) {
       if (body.projectId !== undefined) {
         const nextProjectId = normalizeProjectId(body.projectId)
         if (nextProjectId === '') throw httpError(400, '需求必须归属一个项目')
-        if (normalTasksOf(data, id).length > 0 && nextProjectId !== requirement.projectId) {
-          throw httpError(409, '需求下已有任务卡，不能更换项目')
+        if (projectFace.list().every(project => project.id !== nextProjectId)) throw httpError(400, '项目不存在')
+        if (nextProjectId !== requirement.projectId && (normalTasksOf(data, id).length > 0 || requirement.worktreePath || requirement.sessionId)) {
+          throw httpError(409, '需求已有任务卡、工作树或会话，不能更换项目')
         }
         requirement.projectId = nextProjectId
       }
@@ -1635,10 +1701,15 @@ export function apply(ctx) {
 
   const adjustTask = async (id, body) => {
     const content = requireString(body.content ?? body.body, '调整内容').slice(0, 8000)
-    const task = await store.run(data => {
+    const { task, previous } = await store.run(data => {
       const current = findTask(data, id)
       if (current.kind !== 'normal') throw httpError(400, 'review 任务卡不能调整')
+      if (current.status !== 'done') throw httpError(409, '只有已完成的任务卡可以发起调整')
+      if ((current.blockedBy ?? []).some(dep => !visibleTasks(data).some(task => task.id === dep && task.status === 'done'))) {
+        throw httpError(409, '前置任务未完成，暂不能调整')
+      }
       if (body.ifVersion !== undefined) assertVersion(current, body.ifVersion, '任务卡')
+      const previous = { startedAt: current.startedAt, finishedAt: current.finishedAt }
       current.status = 'running'
       current.sessionError = ''
       current.finishedAt = undefined
@@ -1651,7 +1722,7 @@ export function apply(ctx) {
       })
       current.updatedAt = nowIso()
       current.version += 1
-      return current
+      return { task: current, previous }
     })
     let sessionId = task.sessionId
     let sendError = ''
@@ -1661,6 +1732,11 @@ export function apply(ctx) {
       sendError = error?.message ?? String(error)
       await store.run(data => {
         const current = findTask(data, id)
+        if (current.status === 'running') {
+          current.status = 'done'
+          current.startedAt = previous.startedAt
+          current.finishedAt = previous.finishedAt
+        }
         current.sessionError = sendError.slice(0, 500)
         current.comments.push({ id: newId('c'), author: 'system', body: `[系统] 调整内容发送失败：${sendError.slice(0, 300)}`, createdAt: nowIso() })
         current.updatedAt = nowIso()
@@ -1725,7 +1801,7 @@ export function apply(ctx) {
     if (deleted?.worktreePath && body.keepWorktree !== true) {
       try {
         const projectPath = requireRuntime().projectPath(deleted.projectId)
-        await runGit(projectPath, ['worktree', 'remove', '--force', deleted.worktreePath])
+        await runGit(projectPath, ['worktree', 'remove', deleted.worktreePath])
         await runGit(projectPath, ['worktree', 'prune'])
         worktreeCleanup = 'removed'
       } catch (error) {
@@ -1837,7 +1913,7 @@ export function apply(ctx) {
           body.model = { provider: args.modelProvider, model: args.modelName }
         }
         const created = await createRequirement(body)
-        return `已创建需求：${created.id}「${created.title}」，需求会话已唤起。`
+        return `已创建需求：${created.id}「${created.title}」，${created.status === 'pending' ? '等待定时启动' : '需求会话已唤起'}。`
       },
     })
 
@@ -2029,7 +2105,7 @@ export function apply(ctx) {
           ifVersion: args.ifVersion === undefined ? current.version : args.ifVersion,
         })
         if (result.sendError) {
-          return `任务卡 ${result.task.id} 已重开，但调整内容发送失败：${result.sendError}`
+          return `任务卡 ${result.task.id} 未重开，调整内容发送失败（可重试）：${result.sendError}`
         }
         return `调整内容已发送到任务会话 ${result.sessionId}：${result.task.id}「${result.task.title}」`
       },
@@ -2237,7 +2313,7 @@ export function apply(ctx) {
   // ---- HTTP + SSE ------------------------------------------------------------
   ctx.inject(['webServer', 'workspaceRegistry'], webCtx => {
     projectFace = {
-      list: () => webCtx.workspaceRegistry.list().map(ws => ({ id: ws.id, title: ws.title, path: ws.path })),
+      list: () => webCtx.workspaceRegistry.list().map(ws => ({ id: ws.id, title: ws.title, path: workspacePath(webCtx.workspaceRegistry, ws) })),
     }
 
     const sse = (req, res) => {
@@ -2353,7 +2429,7 @@ export function apply(ctx) {
             return
           }
           if (action === 'review-start') {
-            const triggered = await requireRuntime().maybeTriggerReview(id)
+            const triggered = await requireRuntime().maybeTriggerReview(id, { manual: true })
             if (!triggered.started) throw httpError(409, triggered.reason)
             sendJson(res, 200, { ok: true, value: triggered })
             return

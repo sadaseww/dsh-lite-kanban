@@ -1,6 +1,6 @@
 # 需求任务看板 · 设计与实现细节
 
-> 版本 0.10.1。本文记录插件结构、数据模型、状态流转、HTTP/SSE 契约、会话编排与 Agent 工具。
+> 版本 0.10.2。本文记录插件结构、数据模型、状态流转、HTTP/SSE 契约、会话编排与 Agent 工具。
 
 ## 1. 目标与边界
 
@@ -157,13 +157,13 @@ window.__ModuleLoader__.load({
 
 写接口（POST）要求请求头 `x-liteboard-client: 1` 且 `content-type` 为 JSON，否则 403 / 415；若带 `Origin`，必须与请求 `Host` 同源（或命中环境变量 `DSH_LITE_KANBAN_ORIGIN` 的逗号分隔白名单），否则 403。GET/SSE 只做同源校验。该约束用于阻止本机其它网页或进程直接改写看板，不等同于登录鉴权。
 
-删除需求时默认执行 `git worktree remove --force` + `worktree prune` 清理该需求的工作树，创建时新建的分支保留；请求体 `keepWorktree: true` 可跳过清理。删除任务卡前会检查是否有同需求任务通过 `blockedBy` 依赖它，有则 409。
+删除需求时默认执行 `git worktree remove` + `worktree prune` 清理该需求的工作树，创建时新建的分支保留；请求体 `keepWorktree: true` 可跳过清理。存在未提交改动时不强制删除，清理失败返回 worktreeCleanup。删除任务卡前会检查是否有同需求任务通过 `blockedBy` 依赖它，有则 409。
 
 ## 5. 会话编排
 
 - 每个需求/任务/审查会话在创建时同时写 `sessionLinks`，`session/event` 的 `turn/end` 按 `sessionId` 找到归属结算。
 - `agents.create({ sessionId, meta: { cwd }, agentOptions: { provider, model } })`；`cwd`：任务项目===需求项目且需求有 `worktreePath` 时用工作树，否则用任务项目路径（需求会话用需求项目/工作树）；模型按任务 → 需求 → 默认。
-- 需求会话建好后 `permissionPresets.set(session, 'read-only')` 强制只读；任务会话建好后设为 `danger-full-access`，审查会话设为 `workspace-write`；权限服务不可用时退化为提示词约束。
+- 需求会话建好后 `permissionPresets.set(session, 'read-only')` 强制只读；任务会话建好后设为 `danger-full-access`，审查会话设为 `workspace-write`；权限服务不可用或未生效时停止启动。
 - 会话创建统一组合 DSH 默认 agent preset：`agentPresets.resolve(undefined)` 取默认 preset，`meta.agentPreset` 记录到会话头，`setup` 中 `agentPresets.mount` 挂载工具与人格；`resume` 同样挂载。缺 preset 服务时退化为裸宿主组合（只有插件工具），因此该服务不可用时任务会话会缺 `read/edit/pwsh`。
 - 启动一轮：先 `agent.inject(...)` 写插件上下文行（`source.kind = 'dsh-lite-kanban'`），再 `agent.followup(...)` 写正文并唤醒。
 - 需求会话可多次唤醒做多轮沟通；**turn/end 后不 dispose 需求会话 handle**，保持 live，GUI 继续发消息时由会话控制器复用同一 Agent；任务/审查会话是一次性的，dispose 延迟到事件回调之后（`setTimeout 0`），避免在 loop 派发事件时等待自身退出。
